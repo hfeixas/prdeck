@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""prdeck: hand PRs from coding agents to a merge deck in Rex, where the user merges them.
+
+Agents:
+  prdeck add   [PR] [-m NOTE]      register a PR you opened (safe to repeat)
+  prdeck ready [PR] [-m NOTE]      mark it ready to merge: the deck turns it green
+  prdeck working [PR] [-m NOTE]    not ready (any more), with why
+  prdeck note  [PR] -m NOTE        change the note only
+  prdeck chain PR1 PR2 PR3 ...     these merge in this order (registers any that aren't yet)
+  prdeck order PR --after PR2      PR merges after PR2 (repeat --after; --clear to drop)
+  prdeck status [PR] [--json]      is it merged yet? what does the deck see?
+
+You:
+  prdeck ui                        run the deck in this terminal
+  prdeck pane                      open the deck in a Rex tab (or jump to it)
+  prdeck ls [--all]                list registered PRs
+  prdeck rm PR                     take a PR off the deck
+
+PR is a URL, owner/repo#N, a number in the current repo, or nothing for the
+current branch's PR. In --after and chain, #N or N means the same repo and
+repo#N the same owner.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import prdeck_core as core  # noqa: E402
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"prdeck: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def resolve(ref: str | None, need_head: bool = False) -> dict:
+    """Turn the user's PR reference into {repo, number, url, title?, head?}."""
+    parsed = core.parse_ref(ref) if ref else None
+    if parsed and not need_head:
+        repo, number = parsed
+        return {"repo": repo, "number": number, "url": core.canonical_url(repo, number)}
+    try:
+        v = core.gh_pr_view(ref)
+    except Exception as e:  # noqa: BLE001
+        if parsed:  # GitHub unreachable; the deck will fill the rest in.
+            repo, number = parsed
+            return {"repo": repo, "number": number, "url": core.canonical_url(repo, number)}
+        die(f"could not find the PR ({e})")
+    repo, number = core.parse_ref(v["url"])
+    return {
+        "repo": repo,
+        "number": number,
+        "url": v["url"],
+        "title": v.get("title"),
+        "head": v.get("headRefOid"),
+    }
+
+
+def cmd_add(args, *, ready: bool | None = None, quiet: bool = False, claude_session: str | None = None) -> dict:
+    pr = resolve(args.pr, need_head=bool(ready))
+    agent = core.agent_info(claude_session=claude_session)
+    after = None
+    if getattr(args, "after", None):
+        try:
+            after = [core.dep_ref(r, pr["repo"]) for r in args.after]
+        except ValueError as e:
+            die(str(e))
+
+    def mutate(rec):
+        new = not rec.get("events")
+        if pr.get("title"):
+            rec["title"] = pr["title"]
+        # Keep the first registrant's pane unless this call comes from a Rex pane and
+        # the old one had none, or the agent is re-registering from a new pane.
+        if agent.get("rex_block") or not rec.get("agent"):
+            rec["agent"] = agent
+        if getattr(args, "method", None):
+            rec["merge_method"] = args.method
+        if after is not None:
+            rec["after"] = after
+            core.add_event(rec, "order", "after " + ", ".join(after))
+        if new:
+            core.add_event(rec, "registered", args.note)
+        if args.note:
+            rec["note"] = args.note
+        if ready is True:
+            rec["ready"] = True
+            rec["ready_head"] = pr.get("head")
+            rec["ready_at"] = core.now_iso()
+            core.add_event(rec, "ready", args.note)
+        elif ready is False:
+            rec["ready"] = False
+            rec["ready_head"] = None
+            core.add_event(rec, "working", args.note)
+        elif args.note and not new:
+            core.add_event(rec, "note", args.note)
+
+    rec = core.update_record(pr["repo"], pr["number"], mutate)
+    if not quiet:
+        state = "READY (green on the deck)" if rec.get("ready") else "registered, not ready"
+        if rec.get("after"):
+            state += "; merges after " + ", ".join(rec["after"])
+        print(f"{rec['url']}: {state}")
+        if not core.ui_running():
+            print("note: the deck is not running; the user opens it with `prdeck pane`.")
+    return rec
+
+
+def cmd_order(args) -> None:
+    pr = resolve(args.pr)
+    if args.clear:
+        after = []
+    elif args.after:
+        try:
+            after = [core.dep_ref(r, pr["repo"]) for r in args.after]
+        except ValueError as e:
+            die(str(e))
+    else:
+        rec = core.read_record(core.pr_key(pr["repo"], pr["number"])) or {}
+        print(f"{pr['url']}: merges after " + (", ".join(rec.get("after") or []) or "nothing"))
+        return
+
+    def mutate(rec):
+        rec["after"] = after
+        if not rec.get("agent"):
+            rec["agent"] = core.agent_info()
+        core.add_event(rec, "order", ("after " + ", ".join(after)) if after else "order cleared")
+
+    core.update_record(pr["repo"], pr["number"], mutate)
+    print(f"{pr['url']}: merges after " + (", ".join(after) or "nothing"))
+
+
+def cmd_chain(args) -> None:
+    if len(args.prs) < 2:
+        die("give at least two PRs, first to merge first")
+    prs = [resolve(r) for r in args.prs]
+    agent = core.agent_info()
+    for i, pr in enumerate(prs):
+        after = [f"{prs[i - 1]['repo']}#{prs[i - 1]['number']}"] if i else []
+
+        def mutate(rec, after=after, pr=pr):
+            if not rec.get("events"):
+                core.add_event(rec, "registered")
+            if pr.get("title"):
+                rec["title"] = pr["title"]
+            if not rec.get("agent"):  # setting the order doesn't change whose PR it is
+                rec["agent"] = agent
+            rec["after"] = after
+            if args.name:
+                rec["set_name"] = args.name
+            core.add_event(rec, "order", ("after " + after[0]) if after else "first in its set")
+
+        core.update_record(pr["repo"], pr["number"], mutate)
+    print("merge order: " + "  ->  ".join(f"{p['repo']}#{p['number']}" for p in prs))
+
+
+def cmd_note(args) -> None:
+    if not args.note:
+        die("give the note with -m")
+    cmd_add(args)
+
+
+def cmd_status(args) -> None:
+    pr = resolve(args.pr)
+    key = core.pr_key(pr["repo"], pr["number"])
+    rec = core.read_record(key)
+    archived = False
+    if rec is None:
+        p = core.ARCHIVE / f"{key}.json"
+        if p.exists():
+            rec, archived = json.loads(p.read_text()), True
+    if rec is None:
+        rec = {"repo": pr["repo"], "number": pr["number"], "url": pr["url"], "ready": False}
+        registered = False
+    else:
+        registered = True
+    query = {key: rec}
+    for ref in rec.get("after") or []:
+        k = core.ref_key(ref)
+        repo, n = ref.rsplit("#", 1)
+        query.setdefault(k, {"repo": repo, "number": int(n)})
+    gh, err = core.fetch_github(query)
+    pending = core.pending_after(rec, gh)
+    a = core.assess(rec, gh.get(key), pending)
+    out = {
+        "url": rec["url"],
+        "registered": registered,
+        "archived": archived,
+        "agent_ready": bool(rec.get("ready")),
+        "deck": a["level"],
+        "label": a["label"],
+        "reasons": a["reasons"],
+        "checks": (a["checks"] or {}).get("text"),
+        "merged": a["level"] == "merged",
+        "after": rec.get("after") or [],
+        "waiting_for": [p["ref"] for p in pending],
+        "closed": a["level"] == "closed",
+        "github_error": err,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return
+    print(f"{out['url']}")
+    print(f"  deck:    {a['label']} ({a['level']})" + ("" if registered else "  [not registered]"))
+    if a["reasons"]:
+        print(f"  why:     {'; '.join(a['reasons'])}")
+    if out["checks"]:
+        print(f"  checks:  {out['checks']}")
+    if out["after"]:
+        print(f"  order:   after {', '.join(out['after'])}" + (f" (waiting for {', '.join(out['waiting_for'])})" if out["waiting_for"] else " (all merged)"))
+    if rec.get("note"):
+        print(f"  note:    {rec['note']}")
+    if err:
+        print(f"  github:  {err}")
+
+
+def cmd_ls(args) -> None:
+    recs = core.load_all()
+    if args.all:
+        for p in sorted(core.ARCHIVE.glob("*.json")):
+            try:
+                recs[p.stem] = {**json.loads(p.read_text()), "_archived": True}
+            except json.JSONDecodeError:
+                pass
+    if args.json:
+        print(json.dumps(list(recs.values()), indent=2))
+        return
+    if not recs:
+        print("no PRs on the deck")
+        return
+    for key, r in recs.items():
+        flag = "ready" if r.get("ready") else "working"
+        if r.get("_archived"):
+            flag = "archived"
+        who = r.get("agent", {})
+        where = " / ".join(x for x in (who.get("rex_session_label"), who.get("dir")) if x)
+        print(f"{flag:9} {r['repo']}#{r['number']:<5} {(r.get('title') or '')[:60]:60}  {where}")
+
+
+def cmd_rm(args) -> None:
+    pr = resolve(args.pr)
+    key = core.pr_key(pr["repo"], pr["number"])
+    if core.archive(key):
+        print(f"{pr['url']}: taken off the deck")
+    else:
+        print(f"{pr['url']}: was not on the deck")
+
+
+def cmd_ui(_args) -> None:
+    ui = HERE / "deck_ui.py"
+    os.execvp("uv", ["uv", "run", "--quiet", "--script", str(ui)])
+
+
+PANE_FILE = core.STATE / "pane.json"
+
+
+def _pane_alive(block: str | None) -> bool:
+    return bool(block) and core.rex_json(["session", "inspect", block, "--json"]) is not None
+
+
+SHELLS = ("zsh", "bash", "fish", "sh", "dash")
+
+
+def _pane_program(block: str) -> str | None:
+    p = core.rex_json(["block", "call", "-b", block, "process"]) or {}
+    name = (p.get("foreground") or {}).get("name") or ""
+    return name.lstrip("-")
+
+
+def _wait_for_shell(block: str, seconds: float = 8.0) -> bool:
+    import time
+
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if _pane_program(block) in SHELLS:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _start_in(block: str) -> None:
+    subprocess.run(["rex", "send", "-b", block, f"{HERE / 'prdeck'} ui"], capture_output=True)
+    subprocess.run(["rex", "send-key", "-b", block, "enter"], capture_output=True)
+
+
+def cmd_pane(args) -> None:
+    """The deck runs from a shell in its own tab, so quitting it (q) keeps the tab where it is."""
+    import time
+
+    running = core.ui_running()
+    if running and args.restart:
+        subprocess.run(["rex", "send-key", "-b", running["rex_block"], "q"], capture_output=True)
+        _wait_for_shell(running["rex_block"])  # the deck's process, not just its marker, must be gone
+        running = None
+    if running and _pane_alive(running.get("rex_block")):
+        if not args.restart:
+            subprocess.run(["rex", "focus", running["rex_block"]], capture_output=True)
+            print(f"the deck is already open (pane {running['rex_block']}); focused it")
+            return
+    try:
+        block = json.loads(PANE_FILE.read_text()).get("rex_block")
+    except (FileNotFoundError, json.JSONDecodeError):
+        block = None
+    if _pane_alive(block) and _pane_program(block) in SHELLS:
+        _start_in(block)
+        if not args.restart:
+            subprocess.run(["rex", "focus", block], capture_output=True)
+        print(f"started the deck in its tab ({block})")
+        return
+    cmd = ["rex", "window", "new", "PR Deck", "--json", "-c", str(HERE)]
+    if args.session:
+        cmd += ["-s", args.session]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        die(r.stderr.strip() or "rex window new failed")
+    block = json.loads(r.stdout)["block_ids"][0]
+    core.ensure_dirs()
+    PANE_FILE.write_text(json.dumps({"rex_block": block}))
+    time.sleep(0.8)  # let the shell reach its prompt
+    _start_in(block)
+    print(f"opened the deck in a new tab ({block})")
+
+
+def cmd_hook(_args) -> None:
+    """Claude Code PostToolUse hook: register PRs an agent just opened.
+
+    Never fails the tool call: any error is swallowed."""
+    try:
+        data = json.load(sys.stdin)
+    except Exception:  # noqa: BLE001
+        return
+    try:
+        tool = data.get("tool_name") or ""
+        tin = data.get("tool_input") or {}
+        command = tin.get("command") or ""
+        opened = ("gh pr create" in command) or ("create_pull_request" in tool)
+        if not opened:
+            return
+        resp = data.get("tool_response")
+        text = resp if isinstance(resp, str) else json.dumps(resp)
+        urls = []
+        for m in core.URL_RE.finditer(text.replace("\\/", "/")):
+            u = core.canonical_url(f"{m.group(1)}/{m.group(2)}", int(m.group(3)))
+            if u not in urls:
+                urls.append(u)
+        if not urls:
+            return
+        if data.get("cwd"):
+            os.chdir(data["cwd"])
+        done = []
+        for u in urls[:3]:
+            ns = argparse.Namespace(pr=u, note=None, method=None)
+            cmd_add(ns, quiet=True, claude_session=data.get("session_id"))
+            done.append(u)
+        msg = (
+            "prdeck: registered " + ", ".join(done) + " on the user's PR deck. "
+            "When it is ready to merge (checks green, review handled, change verified), run "
+            "`prdeck ready <url> -m \"<why it is ready>\"`; leave the merge to the user. "
+            "If it must merge after another PR, add `--after <that-pr-url>` (or `prdeck chain <first> <second> ...`)."
+        )
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
+    except Exception:  # noqa: BLE001
+        import traceback
+
+        try:
+            core.ensure_dirs()
+            with open(core.STATE / "hook-errors.log", "a") as fh:
+                fh.write(f"--- {core.now_iso()}\n{traceback.format_exc()}")
+        except OSError:
+            pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="prdeck", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def pr_cmd(name, help_, **kw):
+        p = sub.add_parser(name, help=help_, **kw)
+        p.add_argument("pr", nargs="?", help="PR URL, owner/repo#N, number, or empty for the current branch")
+        p.add_argument("-m", "--note", help="one line for the person merging")
+        return p
+
+    after_help = "a PR that must merge first (repeatable; replaces the list)"
+    p = pr_cmd("add", "register a PR")
+    p.add_argument("--method", choices=["squash", "merge", "rebase"], help="merge method to use")
+    p.add_argument("--ready", action="store_true", help="register it as ready at once")
+    p.add_argument("--after", action="append", metavar="PR", help=after_help)
+    p = pr_cmd("ready", "mark ready to merge (green)")
+    p.add_argument("--method", choices=["squash", "merge", "rebase"])
+    p.add_argument("--after", action="append", metavar="PR", help=after_help)
+    p = pr_cmd("working", "mark not ready", aliases=["unready"])
+    p.add_argument("--after", action="append", metavar="PR", help=after_help)
+    p = sub.add_parser("order", help="set what a PR merges after")
+    p.add_argument("pr")
+    p.add_argument("--after", action="append", metavar="PR", help=after_help)
+    p.add_argument("--clear", action="store_true", help="no merge order")
+    p = sub.add_parser("chain", help="these PRs merge in this order")
+    p.add_argument("prs", nargs="+", metavar="PR")
+    p.add_argument("--name", help="a name for the set, shown on the deck")
+    pr_cmd("note", "change the note")
+    p = sub.add_parser("status", help="what the deck sees")
+    p.add_argument("pr", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("ls", help="list PRs on the deck")
+    p.add_argument("--all", action="store_true", help="include archived")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("rm", help="take a PR off the deck")
+    p.add_argument("pr")
+    sub.add_parser("ui", help="run the deck here")
+    p = sub.add_parser("pane", help="open the deck in a Rex tab")
+    p.add_argument("-s", "--session", help="Rex session (default: this one)")
+    p.add_argument("--restart", action="store_true", help="restart the deck in its tab (after an update)")
+    sub.add_parser("hook", help="Claude Code PostToolUse hook")
+
+    args = ap.parse_args()
+    c = args.cmd
+    if c == "add":
+        cmd_add(args, ready=True if args.ready else None)
+    elif c == "ready":
+        cmd_add(args, ready=True)
+    elif c in ("working", "unready"):
+        cmd_add(args, ready=False)
+    elif c == "note":
+        cmd_note(args)
+    elif c == "order":
+        cmd_order(args)
+    elif c == "chain":
+        cmd_chain(args)
+    elif c == "status":
+        cmd_status(args)
+    elif c == "ls":
+        cmd_ls(args)
+    elif c == "rm":
+        cmd_rm(args)
+    elif c == "ui":
+        cmd_ui(args)
+    elif c == "pane":
+        cmd_pane(args)
+    elif c == "hook":
+        cmd_hook(args)
+
+
+if __name__ == "__main__":
+    main()
